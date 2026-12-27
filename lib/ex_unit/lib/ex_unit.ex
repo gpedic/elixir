@@ -132,6 +132,7 @@ defmodule ExUnit do
           | {:slowest, non_neg_integer()}
           | {:slowest_modules, non_neg_integer()}
           | {:stacktrace_depth, non_neg_integer()}
+          | {:sync_first, boolean()}
           | {:timeout, pos_integer()}
           | {:trace, boolean()}
           | {:test_location_relative_path, String.t()}
@@ -401,6 +402,13 @@ defmodule ExUnit do
 
     * `:stacktrace_depth` - configures the stacktrace depth to be used
       on formatting and reporters, defaults to `20`;
+
+    * `:sync_first` - runs the modules that are not async as soon as they are
+      registered, instead of after all async modules. Async modules that are
+      already running finish first and no other module is started until the
+      sync ones are done, so they still run on their own. With `async_run/0`
+      this allows the sync modules loaded so far to run while more modules are
+      still to be loaded. Defaults to `false`;
 
     * `:timeout` - sets the timeout for the tests in milliseconds, defaults to `60_000`;
 

@@ -40,7 +40,8 @@ defmodule ExUnit.MixProject do
         trace: false,
         after_suite: [],
         repeat_until_failure: 0,
-        dry_run: false
+        dry_run: false,
+        sync_first: false
       ]
     ]
   end

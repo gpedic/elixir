@@ -50,16 +50,20 @@ defmodule ExUnit.Runner do
     modules_to_restore =
       if Keyword.fetch!(opts, :repeat_until_failure) > 0, do: {[], []}, else: nil
 
-    {async_stop_time, modules_to_restore} = async_loop(config, %{}, false, modules_to_restore)
+    {async_once?, sync_time, modules_to_restore} =
+      async_loop(config, %{}, false, 0, modules_to_restore)
+
     stop_time = System.monotonic_time()
 
     if max_failures_reached?(config) do
       EM.max_failures_reached(config.manager)
     end
 
+    # With :sync_first sync modules do not come last, so their time is taken off
     async_us =
-      async_stop_time &&
-        System.convert_time_unit(async_stop_time - start_time, :native, :microsecond)
+      if async_once? do
+        System.convert_time_unit(stop_time - start_time - sync_time, :native, :microsecond)
+      end
 
     run_us = System.convert_time_unit(stop_time - start_time, :native, :microsecond)
     times_us = %{async: async_us, load: load_us, run: run_us}
@@ -89,7 +93,8 @@ defmodule ExUnit.Runner do
       stats_pid: stats_pid,
       timeout: opts[:timeout],
       trace: opts[:trace],
-      dry_run: opts[:dry_run]
+      dry_run: opts[:dry_run],
+      sync_first: opts[:sync_first]
     }
   end
 
@@ -101,41 +106,58 @@ defmodule ExUnit.Runner do
     |> Keyword.put(:include, include)
   end
 
-  defp async_loop(config, running, async_once?, modules_to_restore) do
+  defp async_loop(config, running, async_once?, sync_time, modules_to_restore) do
     available = config.max_cases - map_size(running)
 
     cond do
       # No modules available, wait for one
       available <= 0 ->
         running = wait_until_available(config, running)
-        async_loop(config, running, async_once?, modules_to_restore)
+        async_loop(config, running, async_once?, sync_time, modules_to_restore)
 
       # Slots are available, start with async modules
-      async_modules = ExUnit.Server.take_async_modules(available) ->
-        running = spawn_modules(config, async_modules, true, running)
-        modules_to_restore = maybe_store_modules(modules_to_restore, :async, async_modules)
-        async_loop(config, running, true, modules_to_restore)
+      modules = ExUnit.Server.take_async_modules(available, config.sync_first) ->
+        case modules do
+          # Only with :sync_first: sync modules that were registered meanwhile
+          {:sync, sync_modules} ->
+            modules_to_restore = maybe_store_modules(modules_to_restore, :sync, sync_modules)
+            wait_for_all(config, running)
+            sync_time = sync_time + run_sync_modules(config, sync_modules)
+            async_loop(config, %{}, async_once?, sync_time, modules_to_restore)
+
+          async_modules ->
+            running = spawn_modules(config, async_modules, true, running)
+            modules_to_restore = maybe_store_modules(modules_to_restore, :async, async_modules)
+            async_loop(config, running, true, sync_time, modules_to_restore)
+        end
 
       true ->
         sync_modules = ExUnit.Server.take_sync_modules()
         modules_to_restore = maybe_store_modules(modules_to_restore, :sync, sync_modules)
-
-        # Wait for all async modules
-        0 =
-          running
-          |> Enum.reduce(running, fn _, acc -> wait_until_available(config, acc) end)
-          |> map_size()
-
-        async_stop_time = if async_once?, do: System.monotonic_time(), else: nil
-
-        # Run all sync modules directly
-        for pair <- sync_modules do
-          running = spawn_modules(config, [{nil, [pair]}], false, %{})
-          running != %{} and wait_until_available(config, running)
-        end
-
-        {async_stop_time, modules_to_restore}
+        wait_for_all(config, running)
+        sync_time = sync_time + run_sync_modules(config, sync_modules)
+        {async_once?, sync_time, modules_to_restore}
     end
+  end
+
+  # Wait for all async modules
+  defp wait_for_all(config, running) do
+    0 =
+      running
+      |> Enum.reduce(running, fn _, acc -> wait_until_available(config, acc) end)
+      |> map_size()
+  end
+
+  # Run all sync modules directly and return how long it took
+  defp run_sync_modules(config, sync_modules) do
+    start_time = System.monotonic_time()
+
+    for pair <- sync_modules do
+      running = spawn_modules(config, [{nil, [pair]}], false, %{})
+      running != %{} and wait_until_available(config, running)
+    end
+
+    System.monotonic_time() - start_time
   end
 
   # Expect down messages from the spawned modules.

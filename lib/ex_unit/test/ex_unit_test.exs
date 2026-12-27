@@ -1324,6 +1324,139 @@ defmodule ExUnitTest do
              )
   end
 
+  describe ":sync_first" do
+    test "runs sync modules before async ones" do
+      Process.register(self(), :sync_first_order)
+
+      defmodule SyncFirstAsyncTest do
+        use ExUnit.Case, async: true
+        test "async", do: send(:sync_first_order, :async)
+      end
+
+      defmodule SyncFirstSyncTest do
+        use ExUnit.Case
+        test "sync", do: send(:sync_first_order, :sync)
+      end
+
+      configure_and_reload_on_exit(sync_first: true)
+
+      assert capture_io(fn ->
+               assert ExUnit.run() == %{failures: 0, skipped: 0, total: 2, excluded: 0}
+             end) =~ "\nResult: 2 passed\n"
+
+      assert next_message_in_mailbox() == :sync
+      assert next_message_in_mailbox() == :async
+    end
+
+    test "runs sync modules last without it" do
+      Process.register(self(), :sync_last_order)
+
+      defmodule SyncLastSyncTest do
+        use ExUnit.Case
+        test "sync", do: send(:sync_last_order, :sync)
+      end
+
+      defmodule SyncLastAsyncTest do
+        use ExUnit.Case, async: true
+        test "async", do: send(:sync_last_order, :async)
+      end
+
+      configure_and_reload_on_exit([])
+
+      capture_io(fn ->
+        assert ExUnit.run() == %{failures: 0, skipped: 0, total: 2, excluded: 0}
+      end)
+
+      assert next_message_in_mailbox() == :async
+      assert next_message_in_mailbox() == :sync
+    end
+
+    test "runs sync modules while modules are still loading" do
+      Process.register(self(), :sync_first_loading)
+      configure_and_reload_on_exit(sync_first: true)
+
+      capture_io(fn ->
+        task = ExUnit.async_run()
+
+        defmodule SyncFirstLoadingSyncTest do
+          use ExUnit.Case
+          test "sync", do: send(:sync_first_loading, :sync)
+        end
+
+        # It has run although the suite was not told that all modules are loaded
+        assert_receive :sync
+
+        defmodule SyncFirstLoadingAsyncTest do
+          use ExUnit.Case, async: true
+          test "async", do: send(:sync_first_loading, :async)
+        end
+
+        assert_receive :async
+
+        defmodule SyncFirstLoadingLaterTest do
+          use ExUnit.Case
+          test "sync", do: send(:sync_first_loading, :later)
+        end
+
+        assert_receive :later
+        assert ExUnit.await_run(task) == %{failures: 0, skipped: 0, total: 3, excluded: 0}
+      end)
+    end
+
+    test "waits for running async modules before a sync module" do
+      Process.register(self(), :sync_first_alone)
+      configure_and_reload_on_exit(sync_first: true)
+
+      capture_io(fn ->
+        task = ExUnit.async_run()
+
+        defmodule SyncFirstAloneAsyncTest do
+          use ExUnit.Case, async: true
+
+          test "async" do
+            send(:sync_first_alone, {:started, self()})
+            assert_receive :go
+            Process.sleep(50)
+            send(:sync_first_alone, :async_done)
+          end
+        end
+
+        assert_receive {:started, async}
+
+        defmodule SyncFirstAloneSyncTest do
+          use ExUnit.Case
+          test "sync", do: send(:sync_first_alone, :sync)
+        end
+
+        refute_receive :sync
+        send(async, :go)
+        assert ExUnit.await_run(task) == %{failures: 0, skipped: 0, total: 2, excluded: 0}
+      end)
+
+      assert next_message_in_mailbox() == :async_done
+      assert next_message_in_mailbox() == :sync
+    end
+
+    test "reports the time of sync modules apart from async ones" do
+      defmodule SyncFirstTimeSyncTest do
+        use ExUnit.Case
+        test "sync", do: Process.sleep(100)
+      end
+
+      defmodule SyncFirstTimeAsyncTest do
+        use ExUnit.Case, async: true
+        test "async", do: :ok
+      end
+
+      configure_and_reload_on_exit(sync_first: true)
+      output = capture_io(fn -> ExUnit.run() end)
+
+      assert [_, async, sync] = Regex.run(~r/\(([\d.]+)s async, ([\d.]+)s sync\)/, output)
+      assert String.to_float(sync) >= 0.1
+      assert String.to_float(async) < 0.1
+    end
+  end
+
   ##  Helpers
 
   defp run_with_filter(filters, cases) do

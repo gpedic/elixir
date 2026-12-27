@@ -40,8 +40,8 @@ defmodule ExUnit.Server do
     GenServer.call(@name, {:modules_loaded, uniq?}, @timeout)
   end
 
-  def take_async_modules(count) do
-    GenServer.call(@name, {:take_async_modules, count}, @timeout)
+  def take_async_modules(count, sync_first? \\ false) do
+    GenServer.call(@name, {:take_async_modules, count, sync_first?}, @timeout)
   end
 
   def take_sync_modules() do
@@ -71,8 +71,10 @@ defmodule ExUnit.Server do
   end
 
   # Called on demand until we are signaled all modules are loaded.
-  def handle_call({:take_async_modules, count}, from, %{waiting: nil} = state) do
-    {:noreply, take_modules(%{state | waiting: {from, count}})}
+  # With sync_first?, sync modules registered so far are replied as
+  # {:sync, modules} ahead of any async module.
+  def handle_call({:take_async_modules, count, sync_first?}, from, %{waiting: nil} = state) do
+    {:noreply, take_modules(%{state | waiting: {from, count, sync_first?}})}
   end
 
   # Called once after all async modules have been sent and reverts the state.
@@ -142,7 +144,7 @@ defmodule ExUnit.Server do
   def handle_call({:add, false = _async, _group, names}, _from, %{loaded: loaded} = state)
       when is_integer(loaded) do
     state = update_in(state.sync_modules, &Enum.reverse(names, &1))
-    {:reply, :ok, state}
+    {:reply, :ok, take_modules(state)}
   end
 
   def handle_call({:add, true = _async, nil = _group, names}, _from, %{loaded: loaded} = state)
@@ -178,8 +180,18 @@ defmodule ExUnit.Server do
     state
   end
 
-  defp take_modules(%{waiting: {from, count}} = state) do
+  defp take_modules(%{waiting: {from, count, sync_first?}} = state) do
     cond do
+      sync_first? and state.sync_modules != [] ->
+        # The list is only in order once all modules are loaded.
+        sync_modules =
+          if state.loaded == :done,
+            do: state.sync_modules,
+            else: Enum.reverse(state.sync_modules)
+
+        GenServer.reply(from, {:sync, sync_modules})
+        %{state | sync_modules: [], waiting: nil}
+
       not :queue.is_empty(state.async_modules) ->
         {reply, remaining_modules} = take_until(count, state.async_modules)
         GenServer.reply(from, reply)
